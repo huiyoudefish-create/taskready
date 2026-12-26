@@ -1,0 +1,7 @@
+{
+  "task": "node-frontend",
+  "node": [20, 0],
+  "manifest": "package.json",
+  "lock": "package-lock.json",
+  "dependencies": ["vite"]
+}

@@ -1,0 +1,6 @@
+{
+  "task": "python-desktop",
+  "python": [3, 11],
+  "tk": true,
+  "entry": "desktop.py"
+}

@@ -1,0 +1,7 @@
+{
+  "task": "python-pytest",
+  "python": [3, 11],
+  "distribution": "pytest",
+  "entry": "scout.py",
+  "tests": "tests"
+}
