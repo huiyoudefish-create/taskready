@@ -1,0 +1,6 @@
+{
+  "task": "windows-pyinstaller",
+  "python": [3, 11],
+  "distribution": "PyInstaller",
+  "entry": "main.py"
+}

@@ -19,6 +19,17 @@ TASKS = {
     "python-pytest": {"distribution": "pytest", "tests": "tests"},
     "node-frontend": {"manifest": "package.json"},
 }
+# Closed templates: data files describe these exact constants, never probe arguments.
+SPECIAL = {
+    "android-appium": ("appium", "Appium-Python-Client", "tests", "tests"),
+    "python-flask": ("flask", "Flask", "entry", "app.py"),
+    "windows-pyinstaller": ("pyinstaller", "PyInstaller", "entry", "main.py"),
+}
+ANDROID_NOTES = (
+    "固定位置有 Node 文件，未核实服务端、SDK、驱动和设备",
+    "固定位置未确认 Node，未核实服务端、SDK、驱动和设备",
+)
+ANDROID_STEP = "请人工核对 Node、Appium 服务端、Android SDK、驱动和设备"
 LOCKS = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml")
 RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])")
 
@@ -115,7 +126,13 @@ def read_json(path):
 
 def profile(data):
     task = data.get("task")
-    require(type(task) is str and task in TASKS)
+    require(type(task) is str)
+    if task in SPECIAL:
+        _, package, field, value = SPECIAL[task]
+        require(data == {"task": task, "python": [3, 11], "distribution": package, field: value})
+        require(all(type(v) is int for v in data["python"]))
+        return data
+    require(task in TASKS)
     fixed = TASKS[task]
     node = task == "node-frontend"
     tool = "node" if node else "python"
@@ -155,7 +172,7 @@ except Exception:
     print("unknown")
 """
 METADATA_CODE = r"""
-def report(raw, directory):
+def report(raw, directory, package="pytest"):
     import re
     header, sep, _ = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
     fields = {}
@@ -171,12 +188,18 @@ def report(raw, directory):
         previous = name.lower()
         fields.setdefault(previous, []).append(value.strip())
     versions = fields.get(b"version", [])
-    if not sep or fields.get(b"name") != [b"pytest"] or len(versions) != 1:
+    names = fields.get(b"name", [])
+    if not sep or len(names) != 1 or len(versions) != 1:
+        return "unknown"
+    if package == "pytest":
+        if names != [b"pytest"]:
+            return "unknown"
+    elif names[0].lower() != package.lower().encode("ascii"):
         return "unknown"
     version = versions[0].decode("ascii")
     if not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2}", version):
         return "unknown"
-    if directory.name.lower() != "pytest-" + version + ".dist-info":
+    if directory.name.lower() != package.lower().replace("-", "_") + "-" + version + ".dist-info":
         return "unknown"
     conditions = fields.get(b"requires-python", [])
     requirement = ""
@@ -187,6 +210,7 @@ def report(raw, directory):
 PYTEST_CODE = """from importlib import metadata
 from pathlib import Path
 import sysconfig
+package = globals().get("selected_package", "pytest")
 exe = Path(sys.executable)
 base = exe.parent.parent
 if (base / "pyvenv.cfg").is_file():
@@ -209,7 +233,7 @@ def directory_ok(path):
 if not all(directory_ok(path) for path in paths):
     print("unknown")
 else:
-    found = list(metadata.distributions(name="pytest", path=list(map(str, paths))))
+    found = list(metadata.distributions(name=package, path=list(map(str, paths))))
     if len(found) != 1:
         print("unknown" if found else "missing")
     else:
@@ -225,7 +249,7 @@ else:
                 with file.open("rb") as stream:
                     raw = stream.read(8192)
                 if compatibility:
-                    print(report(raw, directory))
+                    print(report(raw, directory, package))
                     sys.exit(0)
                 header = raw.replace(b"\\r\\n", b"\\n").split(b"\\n\\n", 1)[0].splitlines()
                 names = [line for line in header if line.startswith(b"Name: ")]
@@ -250,13 +274,33 @@ def executable(tool, root):
     return path
 
 
-def probe(tool, root, task, compatibility=False):
+# Only the declaration worker can request these fixed metadata selectors.
+# No v1 field is interpolated into Python code. CLI profiles have no such task.
+DECLARED_METADATA = {
+    "fastapi": "selected_package = 'FastAPI'\n",
+    "requests": "selected_package = 'Requests'\n",
+    "selenium": "selected_package = 'Selenium'\n",
+    "openai": "selected_package = 'OpenAI'\n",
+    "sqlalchemy": "selected_package = 'SQLAlchemy'\n",
+    "pandas": "selected_package = 'Pandas'\n",
+}
+
+
+def probe(tool, root, task, compatibility=False, *, declared_id=None):
+    if task is None or declared_id is not None:
+        require(task is None and tool == "python" and compatibility is True
+                and type(declared_id) is str and declared_id in DECLARED_METADATA)
     path = executable(tool, root)
     args = [str(path)]
     if tool == "node":
         args.append("--version")
     else:
         mode = "compatibility = True\n" + METADATA_CODE if compatibility else "compatibility = False\n"
+        if declared_id is not None:
+            mode = DECLARED_METADATA[declared_id] + mode
+        elif task in SPECIAL:
+            require(compatibility)
+            mode = "selected_package = " + repr(SPECIAL[task][1]) + "\n" + mode
         script = TCL_CODE if task == "python-desktop" else mode + PYTEST_CODE
         args.extend(["-I", "-B", "-S", "-c", PY_CODE + script])
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
@@ -307,6 +351,11 @@ def check(config, root, compatibility=False, rows=None):
         return False
 
     task = config["task"]
+    special = SPECIAL.get(task)
+    if special:
+        require(rows is None)
+        profile(config)
+        compatibility = True
     node = task == "node-frontend"
     tool = "node" if node else "python"
     minimum = config[tool]
@@ -353,15 +402,35 @@ def check(config, root, compatibility=False, rows=None):
     if not node:
         desktop = task == "python-desktop"
         key, label = ("tcl", "tkinter.Tcl()") if desktop else ("pytest", "pytest 发行包元数据")
-        if re.fullmatch(r"\d{1,5}\.\d{1,5}(?:\.\d{1,5})?", extra):
+        if special:
+            key, distribution, field, filename = special
+            label = distribution + " 发行包元数据"
+        if (compat.stable(extra) if special else re.fullmatch(r"\d{1,5}\.\d{1,5}(?:\.\d{1,5})?", extra)):
             add(key, label, "PASS", extra)
         elif extra == "missing":
             add(key, label, "BLOCKED", "当前解释器未找到所需组件", "核对当前解释器及组件")
         else:
             add(key, label, "UNKNOWN", "未取得有效版本", "手动核对解释器环境")
-        file("entry", config["entry"])
-        if not desktop:
-            file("tests", config["tests"], True)
+        if special:
+            file(field, filename, field == "tests")
+            if key == "appium":
+                # Path inspection only. No Node/ADB/Appium process or device access.
+                try:
+                    require(os.name == "nt")
+                    executable("node", root)
+                    note = ANDROID_NOTES[0]
+                except (OSError, ValueError, RuntimeError):
+                    note = ANDROID_NOTES[1]
+                add("android.runtime", "Android / Appium", "UNKNOWN", note, ANDROID_STEP)
+            elif key == "pyinstaller":
+                if sys.platform == "win32":
+                    add("host.windows", "Windows", "PASS", "Windows")
+                else:
+                    add("host.windows", "Windows", "BLOCKED", "非 Windows", "请核对打包平台")
+        else:
+            file("entry", config["entry"])
+            if not desktop:
+                file("tests", config["tests"], True)
     else:
         file("lock", config["lock"])
         package = None
@@ -435,6 +504,8 @@ def main(argv=None):
         source = local(opts.profile)
         require(source.suffix == ".json" and not source.name.startswith("."))
         config = profile(read_json(source))
+        if config["task"] in SPECIAL:
+            require(not opts.plan and opts.catalog is None)
         root = local(opts.project)
         root_issue = None
         try:

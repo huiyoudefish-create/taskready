@@ -1,0 +1,6 @@
+{
+  "task": "python-flask",
+  "python": [3, 11],
+  "distribution": "Flask",
+  "entry": "app.py"
+}

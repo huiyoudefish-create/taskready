@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "Web 开发",
+  "checks": [
+    {"id": "python.version", "params": {"minimum": [3, 11]}},
+    {"id": "entry.present", "params": {"entryId": "app"}},
+    {"id": "distribution.metadata", "params": {"packageId": "flask"}}
+  ]
+}

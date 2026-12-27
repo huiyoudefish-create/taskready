@@ -1,0 +1,6 @@
+{
+  "task": "android-appium",
+  "python": [3, 11],
+  "distribution": "Appium-Python-Client",
+  "tests": "tests"
+}

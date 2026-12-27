@@ -94,6 +94,42 @@ def pytest_spec(project):
     return found[0] if len(found) == 1 and "dependencies" not in project.get("dynamic", []) else None
 
 
+# Only an unambiguous direct requirement, optionally in one named extras group.
+DIST_TASKS = {
+    "android-appium": ("appium", "Appium-Python-Client", "android"),
+    "python-flask": ("flask", "Flask", None),
+    "windows-pyinstaller": ("pyinstaller", "PyInstaller", "build"),
+}
+
+
+def direct_rule(project, package, group):
+    dynamic = project.get("dynamic", [])
+    if "dependencies" in dynamic or group and "optional-dependencies" in dynamic:
+        return None
+    lists = [project.get("dependencies", [])]
+    if group:
+        extras = project.get("optional-dependencies", {})
+        if not isinstance(extras, dict):
+            return None
+        matches = [value for k, value in extras.items() if k.lower() == group]
+        if len(matches) > 1:
+            return None
+        lists.extend(matches)
+    found = []
+    for entries in lists:
+        if not isinstance(entries, list):
+            return None
+        for item in entries:
+            if not isinstance(item, str):
+                return None
+            match = re.fullmatch(r"[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)", item, re.S)
+            if not match:
+                return None
+            if re.sub("[-_.]+", "-", match[1].lower()) == package.lower():
+                found.append(match[2].strip(" \t"))
+    return found[0] if len(found) == 1 else None
+
+
 def component_names(config):
     if config["task"] == "node-frontend":
         return set(config["dependencies"])
@@ -210,7 +246,13 @@ def analyze(config, root, read_bytes, package, actual, extra, metadata, rows, ad
         project_rule = compare("project.python", "pyproject.toml project.requires-python",
                                current, None if "requires-python" in project.get("dynamic", []) else
                                project.get("requires-python"), reason)
-        if "distribution" in config:
+        if config["task"] in DIST_TASKS:
+            key, package_name, group = DIST_TASKS[config["task"]]
+            compare("project." + key, "pyproject.toml " + package_name, extra,
+                    direct_rule(project, package_name, group), "缺少唯一可判定的版本声明")
+            compare(key + ".python", package_name + " Requires-Python", current,
+                    metadata, "发行包元数据缺失、无效或语法不支持")
+        elif "distribution" in config:
             if project.get("dependencies") == [] and "dependencies" not in project.get("dynamic", []):
                 # An empty runtime list says nothing about the test runner's version.
                 constraints["pytest"] = None

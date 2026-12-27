@@ -17,6 +17,12 @@ TIMEOUT = 8.0
 SCOPE = "仅限预检，未运行项目"
 DESK, TEST, WEB, SCOUT = "desktop", "pytest", "node", "scout"
 PROFILES = {
+    "appium": ("profiles/android-appium.json",
+               dict(task="android-appium", python=[3, 11], distribution="Appium-Python-Client", tests="tests")),
+    "flask": ("profiles/python-flask.json",
+              dict(task="python-flask", python=[3, 11], distribution="Flask", entry="app.py")),
+    "pyinstaller": ("profiles/windows-pyinstaller.json",
+                    dict(task="windows-pyinstaller", python=[3, 11], distribution="PyInstaller", entry="main.py")),
     DESK: ("profiles/python-desktop.json",
            dict(task="python-desktop", python=[3, 11], tk=True, entry="desktop.py")),
     TEST: ("profiles/python-pytest.json",
@@ -29,21 +35,25 @@ PROFILES = {
 }
 
 
-def load_rules():
-    path = HOME / "taskready.py"
+def load_rules(name="taskready.py"):
+    if name not in ("taskready.py", "task_import.py", "declared_check.py"):
+        raise ValueError
+    path = HOME / name
     for part in (*reversed(path.parents), path):
         info = part.lstat()
         if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError
-    spec = importlib.util.spec_from_file_location("_taskready_rules", path)
+    spec = importlib.util.spec_from_file_location("_taskready_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 rules = load_rules()
+schema = load_rules("task_import.py")
+declared = load_rules("declared_check.py")
 require = rules.require
 
 
@@ -69,6 +79,13 @@ def directory(raw):
         return path
     except (OSError, ValueError):
         raise BadDirectory from None
+
+
+class Context:
+    directory = staticmethod(directory)
+    rules = rules
+    schema = schema
+    PYTHON = PYTHON
 
 
 def command(key, raw):
@@ -117,6 +134,20 @@ REASONS = {
     "pytest.python": {"发行包元数据缺失、无效或语法不支持"},
     "engine": {"清单或 node 声明缺失、无效或不支持"},
 }
+LABELS.update({"android.runtime": "Android 环境", "host.windows": "打包平台"})
+REQUIREMENTS.update({"android.runtime": "Android / Appium", "host.windows": "Windows"})
+DISTRIBUTIONS = {"appium": "Appium-Python-Client", "flask": "Flask", "pyinstaller": "PyInstaller"}
+for key, package in DISTRIBUTIONS.items():
+    LABELS[key] = package + " 发行包"
+    LABELS["project." + key] = "项目所需 " + package
+    LABELS[key + ".python"] = package + " 所需 Python"
+    REQUIREMENTS[key] = package + " 发行包元数据"
+    REQUIREMENTS["project." + key] = "pyproject.toml " + package
+    REQUIREMENTS[key + ".python"] = package + " Requires-Python"
+    REASONS["project." + key] = {"缺少唯一可判定的版本声明"}
+    REASONS[key + ".python"] = REASONS["pytest.python"]
+
+
 EMPTY_DEPS = "project.dependencies 为空，无法从这里确定测试需要哪个 pytest 版本"
 
 
@@ -128,6 +159,10 @@ def present(item, profile, versions):
     expected = REQUIREMENTS.get(name, profile.get("entry"))
     if name == "project.pytest" and text == EMPTY_DEPS:
         expected = "pytest 测试工具版本"
+    if name == "android.runtime":
+        require(state == "UNKNOWN" and text in rules.ANDROID_NOTES and suggestion == rules.ANDROID_STEP)
+        require(item["requirement"] == expected and len(item) == 5)
+        return state, label, text, suggestion
     require(item["requirement"] == expected and suggestion in SUGGESTIONS)
     require((state == "PASS") == (suggestion == "无需处理"))
     fields = {"id", "status", "requirement", "evidence", "suggestion"}
@@ -156,11 +191,15 @@ def present(item, profile, versions):
             else:
                 require(state == "UNKNOWN")
             text = text + "，最低 " + ".".join(map(str, minimum))
-    elif name in ("tcl", "pytest"):
+    elif name == "host.windows":
+        require(sys.platform == "win32" and state == "PASS" and text == "Windows")
+    elif name in ("tcl", "pytest") or name in DISTRIBUTIONS:
         if state == "PASS":
             require(re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){1,2}", text))
+            if name in DISTRIBUTIONS:
+                require(rules.compat.stable(text))
             versions[name] = text
-            text += "，已读取版本" if name == "pytest" else "，已初始化"
+            text += "，已初始化" if name == "tcl" else "，已读取版本"
         else:
             require(text == {"UNKNOWN": "未取得有效版本", "BLOCKED": "当前解释器未找到所需组件"}[state])
     elif name in ("entry", "tests", "manifest", "lock"):
@@ -182,6 +221,8 @@ def present(item, profile, versions):
         suggestion = "查测试说明或向维护者确认，无需改运行依赖"
     else:
         component = {"project.pytest": "pytest", "engine": "node"}.get(name, "python")
+        if name.startswith("project.") and name[8:] in DISTRIBUTIONS:
+            component = name[8:]
         actual = versions.get(component)
         observed = actual if rules.compat.stable(actual) else "未知"
         prefix = "实际 " + observed + "，要求 "
@@ -189,12 +230,18 @@ def present(item, profile, versions):
         condition = text[len(prefix):]
         parsed = rules.compat.rules(condition, name == "engine")
         require(parsed or condition in REASONS[name])
+        if name.endswith(".python") and name[:-7] in DISTRIBUTIONS and name[:-7] not in versions:
+            require(not parsed)
         match = rules.compat.fits(actual, parsed)
         require(state == ("UNKNOWN" if match is None else "PASS" if match else "BLOCKED"))
         if not parsed:
             text = condition
             if name == "project.python":
                 suggestion = "核对 pyproject.toml 中的 Python 版本要求"
+            elif name.startswith("project.") and component in DISTRIBUTIONS:
+                suggestion = "请确认项目中唯一且受支持的版本条件"
+            elif name.endswith(".python") and name[:-7] in DISTRIBUTIONS:
+                suggestion = "请核对发行包的 Python 版本要求"
             elif name == "project.pytest":
                 text = "没有找到明确的 pytest 版本要求"
                 suggestion = "请查测试说明或向维护者确认版本"
@@ -226,6 +273,13 @@ def decode(raw, code, key):
         if items[2]["status"] == "PASS":
             names.append("metadata")
         names += ["dep.vite", "engine"]
+    elif key in DISTRIBUTIONS:
+        names = ["python", key, "tests" if key == "appium" else "entry"]
+        if key == "appium":
+            names.append("android.runtime")
+        if key == "pyinstaller":
+            names.append("host.windows")
+        names.extend(("project.python", "project." + key, key + ".python"))
     elif key == DESK:
         names = ["python", "tcl", "entry", "project.python"]
     else:
@@ -278,18 +332,28 @@ def limit_output(pipe, data, win):
 
 
 def run(key, path, stop):
-    """The only spawn route is the fixed check above; never use a command shell."""
+    """Two fixed check workers share one bounded Windows job policy."""
     import _winapi as win
     import msvcrt
 
     if stop.is_set():
         raise Cancelled
     end = time.monotonic() + TIMEOUT
-    args = command(key, path)
+    raw = None
+    if type(key) is declared.Selection:
+        require(path == key.project and sys.flags.isolated and sys.flags.no_site
+                and sys.flags.dont_write_bytecode and rules.local(HOME) == HOME)
+        for name in ("taskready.py", "compatibility.py", "gui_backend.py", "taskready_gui.py",
+                     "task_import.py", "declared_check.py"):
+            rules.inspect(HOME / name)
+        raw = declared.request(key, Context)
+        args = [str(PYTHON), "-I", "-B", "-S", "-X", "utf8", str(HOME / "gui_backend.py")]
+    else:
+        args = command(key, path)
     api, limits, info = job_api()
     job = api.CreateJobObjectW(None, None)
     require(job)
-    proc = thread = read = write = None
+    proc = thread = read = write = incoming = None
     assigned = False
     data = bytearray()
     try:
@@ -298,15 +362,23 @@ def run(key, path, stop):
         require(0 < api.GetWindowsDirectoryW(windows, len(windows)) < len(windows))
         env = {"SystemRoot": windows.value, "WINDIR": windows.value}
         read, write = win.CreatePipe(None, 65536)
+        if raw is not None:
+            incoming, sender = win.CreatePipe(None, 65536)
+            try:
+                require(win.WriteFile(sender, raw) == (len(raw), 0))
+            finally:
+                win.CloseHandle(sender)
+            os.set_handle_inheritable(incoming, True)
         with open(os.devnull, "r+b", buffering=0) as sink:
             nul = msvcrt.get_osfhandle(sink.fileno())
             os.set_handle_inheritable(nul, True)
             os.set_handle_inheritable(write, True)
             startup = subprocess.STARTUPINFO()
             startup.dwFlags = subprocess.STARTF_USESTDHANDLES
-            startup.hStdInput = startup.hStdError = nul
+            startup.hStdError = nul
+            startup.hStdInput = incoming if incoming is not None else nul
             startup.hStdOutput = write
-            startup.lpAttributeList = {"handle_list": [nul, write]}
+            startup.lpAttributeList = {"handle_list": [nul, write] + ([incoming] if incoming is not None else [])}
             if stop.is_set():
                 raise Cancelled
             # Direct absolute application, fixed argv and CREATE_SUSPENDED. No shell.
@@ -330,7 +402,10 @@ def run(key, path, stop):
                 break
         if stop.is_set():
             raise Cancelled
-        return decode(bytes(data), win.GetExitCodeProcess(proc), key)
+        code = win.GetExitCodeProcess(proc)
+        if raw is not None:
+            return declared.decode(bytes(data), code, raw, key, Context)
+        return decode(bytes(data), code, key)
     finally:
         try:
             if proc is not None:
@@ -349,6 +424,19 @@ def run(key, path, stop):
                     else:
                         raise RuntimeError
         finally:
-            for handle in (thread, proc, read, write, job):
+            for handle in (thread, proc, read, write, incoming, job):
                 if handle is not None:
                     win.CloseHandle(handle)
+
+
+if __name__ == "__main__":
+    import _winapi
+    import msvcrt
+    if (len(sys.argv) != 1 or not sys.flags.isolated or not sys.flags.no_site
+            or not sys.flags.dont_write_bytecode
+            or _winapi.GetFileType(msvcrt.get_osfhandle(0)) != 3):
+        raise SystemExit(125)
+    try:
+        raise SystemExit(declared.serve(Context))
+    except Exception:
+        raise SystemExit(125)
