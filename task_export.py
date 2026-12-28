@@ -1,7 +1,8 @@
-"""Windows-only, single-use export of an already retained v1 declaration."""
+"""Windows-only, single-use export of an already retained v1 or v2 declaration."""
 import contextlib
 import ctypes as ct
 from ctypes import wintypes as wt
+import json
 import os
 from pathlib import Path
 import re
@@ -142,8 +143,38 @@ def canonical(declaration, engine):
     return raw
 
 
-def prepare(folder, filename, declaration, engine):
-    raw = canonical(declaration, engine)
+def canonical_v2(card, schema):
+    """Encode only the v2 grammar, preserving check order and absent endpoints."""
+    require(type(card) is schema.Card and type(card.name) is str and len(card.name) <= 32)
+    require(type(card.checks) is tuple and 1 <= len(card.checks) <= schema.MAX_CHECKS)
+    checks = []
+    for item in card.checks:
+        require(type(item) is schema.Check and type(item.id) is str)
+        params = {}
+        if item.id == schema.ENTRY:
+            require(type(item.target) is str and item.target in schema.FILES and item.bounds is None)
+            params["entryId"] = item.target
+        else:
+            if item.id == schema.PACKAGE:
+                require(type(item.target) is str and item.target in schema.ENTRIES)
+                params["packageId"] = item.target
+            else:
+                require(item.id == schema.PYTHON and item.target is None)
+            require(type(item.bounds) is schema.Bounds)
+            for key, end in zip(("minimum", "before"), item.bounds, strict=True):
+                if end is not None:
+                    require(type(end) is tuple and len(end) == 3)
+                    require(all(type(n) is int and 0 <= n <= 9999 for n in end))
+                    params[key] = ".".join(map(str, end))
+        checks.append({"id": item.id, "params": params})
+    doc = {"schemaVersion": 2, "name": card.name, "checks": checks}
+    raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf8")
+    require(0 < len(raw) <= 8192 and schema.parse(raw) == card)
+    return raw
+
+
+def prepare(folder, filename, declaration, engine, *, v2=None):
+    raw = canonical(declaration, engine) if v2 is None else canonical_v2(declaration, v2)
     path = target(folder, filename, engine.rules)
     with locked(path, engine.rules) as locks:
         return Preview(path, tuple(item[2] for item in locks), raw)
@@ -158,9 +189,9 @@ def write_once(handle, raw):
     require(count.value == len(raw) and buf.raw[:count.value] == raw)
 
 
-def save(snapshot, declaration, engine):
+def save(snapshot, declaration, engine, *, v2=None):
     require(type(snapshot) is Preview)
-    raw = canonical(declaration, engine)
+    raw = canonical(declaration, engine) if v2 is None else canonical_v2(declaration, v2)
     require(raw == snapshot.data)
     path = target(str(snapshot.path.parent), snapshot.path.name, engine.rules)
     require(str(path) == str(snapshot.path))

@@ -2,12 +2,14 @@
 import ctypes
 from ctypes import wintypes
 import importlib.util
+import json
 import os
 from pathlib import Path
 import queue
 import stat
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog
 
@@ -15,7 +17,9 @@ HERE = Path(__file__).absolute().parent
 
 
 def ui_module(filename):
-    if filename not in ("gui_backend.py", "task_export.py"):
+    if filename not in ("gui_backend.py", "task_export.py", "task_v2.py", "evidence_match.py",
+                        "host_policy.py", "current_evidence.py", "evidence_sources.py", "comparison_view.py",
+                        "task_delta.py", "task_checklist.py", "checklist_view.py"):
         raise ValueError("unknown UI module")
     path = HERE / filename
     if sys.platform != "win32" or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
@@ -35,6 +39,50 @@ def ui_module(filename):
 engine = ui_module("gui_backend.py")
 declarations = engine.schema
 exporter = ui_module("task_export.py")
+cards = ui_module("task_v2.py")
+
+
+def comparison_module():
+    # Bind the core's fixed imports during single-threaded startup only.
+    modules = {"task_v2": cards, "compatibility": engine.rules.compat, "gui_backend": engine}
+    names = ("evidence_match", "host_policy", "current_evidence", "evidence_sources", "comparison_view",
+             "task_delta", "task_checklist", "checklist_view")
+    if any(key in sys.modules for key in (*modules, *names)):
+        raise SystemExit("比较模块名称冲突。 / Comparison module conflict.")
+    try:
+        sys.modules.update(modules)
+        for key in names:
+            modules[key] = ui_module(key + ".py")
+            sys.modules[key] = modules[key]
+        return modules["comparison_view"], modules["checklist_view"]
+    finally:
+        for key, module in modules.items():
+            if sys.modules.get(key) is module:
+                del sys.modules[key]
+
+
+comparison, checklist_view = comparison_module()
+
+
+def comparison_scope(path):
+    root = engine.directory(path)
+    info = engine.rules.inspect(root, True)
+    engine.require(info.st_ino and not HERE.is_relative_to(root))
+    return str(root), info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def compare_worker(card, scope, cases, en, stop, mailbox):
+    text = None
+    try:
+        if not stop.is_set() and comparison_scope(scope[0]) == scope:
+            result = comparison.sources.compare(card, scope[0], cases)
+            if not stop.is_set() and comparison_scope(scope[0]) == scope:
+                text = comparison.render(card, result, en)
+    except Exception:
+        pass  # Do not forward OS paths, input strings or exception details.
+    mailbox.put_nowait(text)
+
+
 TASKS = {
     "desktop": ("Python / Tk 桌面开发", "检查 desktop.py、Python 和 Tcl，不打开项目窗口。"),
     "pytest": ("pytest 接口测试 · app.py 示例", "检查 app.py、tests 目录和 pytest 版本，不运行测试。"),
@@ -451,6 +499,9 @@ class App:
         self.task = tk.StringVar(root, "")
         self.path = tk.StringVar(root, "")
         self.thread = None
+        self.comparing = False
+        self.delta_timer = None
+        self.compare_timer = None
         self.closing = False
         self.completed = self.preview = None
         self.revision = 0
@@ -519,6 +570,10 @@ class App:
         footer = tk.Frame(root, bg=BG)
         footer.pack(side="bottom", fill="x", padx=self.px(24), pady=(self.gap(8), self.gap(13)))
         self.caption(footer, "仅核对所选任务的前置条件。通过不保证应用能启动或测试能通过。", color=MUTED, size=13).pack(side="left")
+        self.card = None
+        self.card_btn = self.button(footer, "", self.open_card)
+        self.card_btn.configure(pady=self.gap(2), padx=self.px(7), font=(FONT, -self.px(13)), fg=TEAL)
+        self.card_btn.pack(side="right")
         self.custom = self.approval = None
         self.retained = self.pending = self.import_win = None
         self.selecting = False
@@ -589,17 +644,526 @@ class App:
         self.hint.configure(text=self.tr(TASKS[key][1] if key else "请选择要完成的任务。"))
 
     def import_caption(self):
+        caption = "Card v2" if self.en else "需求卡 v2"
+        self.card_btn.configure(text=caption + (" ✓" if self.card else ""))
         text = ("Manage JSON" if self.en else "管理已保留声明") if self.retained else (
             "Import JSON" if self.en else "导入任务 JSON")
         self.import_btn.configure(text=text)
         self.new_btn.configure(text="New custom task" if self.en else "新建自定义任务")
 
     def dismiss_import(self):
+        if self.delta_timer is not None:
+            self.root.after_cancel(self.delta_timer)
+            self.delta_timer = None
+        if self.compare_timer is not None:
+            self.root.after_cancel(self.compare_timer)
+            self.compare_timer = None
+        if self.comparing:
+            self.cancel_event.set()
         self.approval = None
         win, self.import_win = self.import_win, None
         self.pending = None
         if win is not None:
             win.destroy()
+
+    def open_card(self):
+        if self.thread or self.closing or self.selecting or self.import_win:
+            return
+        self.dismiss_preview()
+        win = self.import_win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.transient(self.root)
+        win.configure(bg=BG, padx=self.px(14), pady=self.gap(10))
+        self.root.layout.place(win, preview=True)
+
+        def tr(zh, en):
+            return en if self.en else zh
+
+        def active():
+            return (self.import_win is win and not self.closing and not self.selecting
+                    and not self.thread)
+
+        def cancel():
+            if win is self.import_win:
+                self.dismiss_import()
+
+        win.title(tr("需求卡 v2", "Task card v2"))
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda _: cancel())
+        note = tr("保留后可比较环境或导出声明。不执行项目，不分享结果。",
+                  "Keep to compare or export. No project runs or result sharing.")
+        label(win, note, size=14, bold=True, color=TEAL, wraplength=self.px(432)).pack(fill="x")
+        actions = tk.Frame(win, bg=BG)
+        actions.pack(side="bottom", fill="x", pady=(self.gap(4), 0))
+
+        def button(parent, zh, en, command, primary=False):
+            b = self.button(parent, tr(zh, en), command, primary)
+            b.configure(font=(FONT, -self.px(14)), padx=self.px(8), pady=self.gap(4))
+            return b
+
+        self.card_cancel = button(actions, "取消", "Cancel", cancel)
+        self.card_cancel.pack(side="right")
+        form = tk.Frame(win, bg=BG)
+        form.pack(fill="both", expand=True)
+        bar = tk.Frame(form, bg=BG)
+        bar.pack(fill="x", pady=self.gap(3))
+        self.card_hint = label(form, size=13, color=MUTED, wraplength=self.px(428))
+        self.card_hint.pack(side="bottom", fill="x")
+        self.card_hint.configure(text=tr("名称示例「接口开发」。版本如 3.11.0。每包至少填一个界限。",
+                                         "Name e.g. Web API. Use 3.11.0 format. Set ≥1 bound per package."))
+        area = tk.Frame(form, bg=BG)
+        area.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(area, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        canvas = tk.Canvas(area, highlightthickness=0, bg=BG, yscrollcommand=scroll.set)
+        canvas.pack(fill="both", expand=True)
+        scroll.configure(command=canvas.yview)
+        grid = tk.Frame(canvas, bg=BG)
+        slot = canvas.create_window(0, 0, anchor="nw", window=grid)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(slot, width=e.width))
+        grid.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        for i, weight in enumerate((3, 2, 2)):
+            grid.columnconfigure(i, weight=weight)
+
+        def reveal(e):
+            y = e.widget.winfo_y()
+            if y < canvas.canvasy(0) or y + e.widget.winfo_height() > canvas.canvasy(canvas.winfo_height()):
+                canvas.yview_moveto(y / max(grid.winfo_height(), 1))
+
+        def field(row, col, options=None, span=1):
+            style = dict(font=(FONT, -self.px(14)), width=8, exportselection=False)
+            if options is None:
+                box = ttk.Entry(grid, **style)
+            else:
+                box = ttk.Combobox(grid, state="readonly", values=options, **style)
+                box.current(0)
+            box.grid(row=row, column=col, columnspan=span, sticky="ew", padx=2, pady=2)
+            box.bind("<FocusIn>", reveal)
+            return box
+
+        label(grid, tr("名称", "Name"), size=14).grid(row=0, column=0, sticky="w")
+        self.card_name = field(0, 1, span=2)
+        label(grid, tr("项目入口", "Entry"), size=14).grid(row=1, column=0, sticky="w")
+        skip = tr("跳过", "Skip")
+        self.card_entry = field(1, 1, (skip, *(k + ".py" for k in cards.FILES)), 2)
+        for i, title in enumerate((tr("组件", "Component"), tr("最低 ≥", "Minimum ≥"),
+                                   tr("上限 <", "Before <"))):
+            label(grid, title, size=13, color=MUTED).grid(row=2, column=i, sticky="w")
+        label(grid, "Python", size=14).grid(row=3, column=0, sticky="w")
+        self.card_python = (field(3, 1), field(3, 2))
+        self.card_python[0].insert(0, "3.11.0")
+        packages = tuple(cards.ENTRIES)
+        names = (skip, *(engine.declared.PACKAGES[k][1] for k in packages))
+        self.card_rows = [(field(i, 0, names), field(i, 1), field(i, 2))
+                          for i in range(4, 4 + cards.MAX_PACKAGES)]
+
+        def editing():
+            return active() and form.winfo_manager() == "pack"
+
+        def preview(card, saved=False):
+            if not editing():
+                return
+            form.pack_forget()
+            self.card_review.pack_forget()
+            panel = tk.Frame(win, bg=BG)
+            panel.pack(fill="both", expand=True)
+            title = tr("已保留", "Retained") if saved else tr("请核对", "Review")
+            label(panel, title + " · v2", bold=True).pack(fill="x", pady=self.gap(5))
+            if saved:
+                def compare_card():
+                    if current() and self.card is card:
+                        self.choose_comparison(win, card)
+
+                self.compare_btn = button(panel, "选择目录并预览环境比较…",
+                                          "Choose folder and review comparison…", compare_card, True)
+                self.compare_btn.pack(fill="x", pady=(0, self.gap(5)))
+
+                def compare_requirements():
+                    if current() and self.card is card:
+                        self.choose_delta(win, card)
+
+                self.delta_btn = button(panel, "选择另一张 v2 卡，查看条件差异…",
+                                        "Choose another v2 card to compare rules…", compare_requirements)
+                self.delta_btn.pack(fill="x", pady=(0, self.gap(5)))
+            lines = [tr("名称 · ", "Name · ") + card.name]
+            for check in card.checks:
+                if check.id == cards.ENTRY:
+                    lines.append(tr("入口 · ", "Entry · ") + check.target + ".py")
+                    continue
+                title = "Python" if check.id == cards.PYTHON else engine.declared.PACKAGES[check.target][1]
+                terms = [op + ".".join(map(str, v)) for op, v in
+                         zip(("≥ ", "< "), check.bounds, strict=True) if v is not None]
+                lines.append(title + "   " + "   ".join(terms))
+            view = self.card_text = tk.Text(panel, wrap="char", width=1, height=1, bd=0,
+                                            font=(FONT, -self.px(15)), exportselection=False,
+                                            padx=self.px(8), pady=self.gap(6), fg=INK)
+            side = ttk.Scrollbar(panel, command=view.yview)
+            side.pack(side="right", fill="y")
+            view.pack(fill="both", expand=True)
+            view.insert("1.0", "\n\n".join(lines))
+            view.configure(state="disabled", yscrollcommand=side.set)
+
+            def current():
+                return active() and panel.winfo_exists() and self.card_text is view
+
+            def back():
+                if current():
+                    panel.destroy()
+                    accept.destroy()
+                    self.card_back.destroy()
+                    if saved:
+                        export.destroy()
+                    form.pack(fill="both", expand=True)
+                    self.card_review.pack(side="left")
+
+            def commit():
+                if current():
+                    self.card = None if saved else card
+                    self.import_caption()
+                    cancel()
+
+            if saved:
+                def export_card():
+                    if current() and self.card is card:
+                        self.choose_export(win, card=card)
+
+                export = self.card_export = button(actions, "导出 v2 JSON…", "Export v2 JSON…",
+                                                   export_card, True)
+                export.pack(side="left", padx=(0, self.px(5)))
+                accept = button(actions, "清除 v2", "Clear v2", commit)
+            elif self.card:
+                accept = button(actions, "确认替换 v2", "Replace v2", commit, True)
+            else:
+                accept = button(actions, "确认保留 v2", "Keep v2", commit, True)
+            self.card_accept = accept
+            accept.pack(side="left")
+            self.card_back = button(actions, "返回", "Back", back)
+            self.card_back.pack(side="left", padx=self.px(6))
+            view.focus_set()
+
+        def bounds(low, high):
+            return {k: box.get() for k, box in (("minimum", low), ("before", high)) if box.get()}
+
+        def review():
+            if not editing():
+                return
+            try:
+                checks = [{"id": cards.PYTHON, "params": bounds(*self.card_python)}]
+                index = self.card_entry.current()
+                if index < 0:
+                    raise ValueError
+                if index:
+                    checks.append({"id": cards.ENTRY, "params": {"entryId": cards.FILES[index-1]}})
+                for choice, low, high in self.card_rows:
+                    index = choice.current()
+                    params = bounds(low, high)
+                    if index < 0 or (not index and params):
+                        raise ValueError
+                    if index:
+                        params["packageId"] = packages[index-1]
+                        checks.append({"id": cards.PACKAGE, "params": params})
+                data = {"schemaVersion": 2, "name": self.card_name.get(), "checks": checks}
+                card = cards.parse(json.dumps(data, ensure_ascii=False).encode("utf8"))
+            except (ValueError, tk.TclError):
+                self.card_hint.configure(fg="#A43020", text=tr(
+                    "请核对名称、入口、重复包和三段版本。Python 最低 3.11.0，低于 3.15.0。",
+                    "Check name, entry, duplicate packages and bounds. Python ≥ 3.11.0 and < 3.15.0."))
+                return
+            preview(card)
+
+        def choose():
+            if not editing():
+                return
+            self.selecting = True
+            try:
+                path = filedialog.askopenfilename(parent=win, initialdir=str(HERE),
+                                                  filetypes=(("JSON", "*.json"),),
+                                                  title=tr("选择本机 v2 声明", "Choose local v2 JSON"))
+                if not path or self.import_win is not win or self.closing:
+                    return
+                card = cards.parse(declarations.read_bytes(path, engine.rules))
+            except (OSError, ValueError, tk.TclError, OverflowError):
+                if self.import_win is win:
+                    self.card_hint.configure(fg="#A43020", text=tr(
+                        "无法导入。请选择本机普通 v2 JSON 文件，最多 8192 字节。",
+                        "Use a regular local v2 JSON file up to 8192 bytes."))
+                return
+            finally:
+                self.selecting = False
+            preview(card)
+
+        self.card_load = button(bar, "导入 v2 JSON", "Import v2 JSON", choose)
+        self.card_load.pack(side="left")
+        if self.card:
+            self.card_show = button(bar, "查看已保留 v2", "View retained v2", lambda: preview(self.card, True))
+            self.card_show.pack(side="right")
+        self.card_review = button(actions, "预览 v2", "Preview v2", review, True)
+        self.card_review.pack(side="left")
+        win.deiconify()
+        win.grab_set()
+        self.card_name.focus_set()
+
+    def choose_delta(self, owner, old):
+        revision, retained, en = self.revision, self.retained, self.en
+
+        def valid(window):
+            return (window is self.import_win and not self.closing and not self.thread
+                    and self.revision == revision and self.en == en and self.card is old
+                    and self.retained is retained and not self.pending and not self.approval)
+
+        if owner is None or self.selecting or not valid(owner) or type(old) is not cards.Card:
+            return
+        self.selecting = True
+        try:
+            path = filedialog.askopenfilename(
+                parent=owner, initialdir=str(HERE), filetypes=(("JSON", "*.json"),),
+                title="Choose the new v2 card for comparison" if en else "选择要对照的新 v2 需求卡")
+            if not path or not valid(owner):
+                return
+            new = cards.parse(declarations.read_bytes(path, engine.rules))
+            summary = checklist_view.preview(old, new, en)
+        except (ValueError, OSError, OverflowError, tk.TclError):
+            if valid(owner):
+                self.delta_btn.configure(text=("Choose a valid local v2 JSON (≤ 8 KiB) · Retry" if en else
+                                               "请重选有效本机 v2 JSON（最多 8 KiB）"))
+            return
+        finally:
+            self.selecting = False
+        if not valid(owner):
+            return
+        self.dismiss_import()
+        win = self.import_win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.transient(self.root)
+        win.configure(bg=BG, padx=self.px(14), pady=self.gap(10))
+        self.root.layout.place(win, preview=True)
+        win.title("TaskReady · " + ("Card differences" if en else "需求卡差异"))
+        title = label(win, "Old → New · Review changes" if en else "旧 → 新 · 核对条件差异",
+                      size=17, bold=True)
+        title.pack(fill="x")
+        label(win, "Local only. No checks run. Closes after 2 minutes." if en else
+              "仅本地计算，不启动体检。当前页面 2 分钟后关闭。",
+              size=13, color=MUTED, wraplength=self.px(428)).pack(fill="x")
+        actions = tk.Frame(win, bg=BG)
+        actions.pack(side="bottom", fill="x", pady=(self.gap(6), 0))
+        scroll = ttk.Scrollbar(win)
+        scroll.pack(side="right", fill="y", pady=self.gap(6))
+        box = self.delta_text = tk.Text(win, width=1, height=1, wrap="char", bd=0, undo=False,
+                                        exportselection=False, font=(FONT, -self.px(14)),
+                                        padx=self.px(8), pady=self.gap(6), fg=INK,
+                                        yscrollcommand=scroll.set)
+        scroll.configure(command=box.yview)
+        box.pack(fill="both", expand=True, pady=self.gap(6))
+        for event in ("<<Copy>>", "<<Cut>>", "<Control-Insert>", "<Control-c>", "<Control-C>"):
+            box.bind(event, lambda _: "break")
+
+        def show(text):
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+            box.yview_moveto(0)
+
+        def cancel():
+            if self.import_win is win:
+                self.dismiss_import()
+
+        def expire_after_two_minutes():
+            if self.delta_timer is not None:
+                self.root.after_cancel(self.delta_timer)
+            self.delta_timer = self.root.after(120000, cancel)
+
+        used = False
+        deadline = time.monotonic() + 120
+
+        def confirm():
+            nonlocal used
+            if used or self.import_win is not win:
+                return
+            used = True
+            if (not valid(win) or self.selecting or not win.winfo_viewable()
+                    or time.monotonic() >= deadline or box.cget("state") != "disabled"
+                    or box.get("1.0", "end-1c") != summary):
+                cancel()
+                return
+            self.delta_confirm.destroy()
+            try:
+                result = checklist_view.checklist(old, new, en)
+            except (ValueError, TypeError, KeyError):
+                cancel()
+                return
+            title.configure(text="Evidence needed for the new card" if en else "新卡待核证据清单")
+            show(result)
+            self.delta_cancel.configure(text="Close" if en else "关闭")
+            expire_after_two_minutes()
+
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda _: cancel())
+        self.delta_cancel = self.button(actions, "Cancel" if en else "取消", cancel)
+        self.delta_cancel.pack(side="right")
+        self.delta_confirm = self.button(actions, "Show checklist" if en else "确认查看待核清单",
+                                         confirm, True)
+        self.delta_confirm.pack(side="left")
+        show(summary)
+        expire_after_two_minutes()
+        win.deiconify()
+        win.grab_set()
+
+    def choose_comparison(self, owner, card):
+        revision, retained, en = self.revision, self.retained, self.en
+
+        def valid(win):
+            return (self.import_win is win and not self.closing and self.card is card
+                    and self.retained is retained and self.en == en and self.revision == revision
+                    and not self.pending and not self.approval)
+
+        if self.thread or self.selecting or not valid(owner) or type(card) is not cards.Card:
+            return
+        self.selecting = True
+        try:
+            path = filedialog.askdirectory(parent=owner, mustexist=True, title=(
+                "Select a local sample project" if en else "选择本机合成项目目录"))
+            if not path or not valid(owner):
+                return
+            scope = comparison_scope(path)
+            cases = comparison.scenarios(card)
+            summary = comparison.scope(card, scope[0], en) + ("\nReview expires in 2 min. Results clear after 30 s." if en else
+                                                               "\n预览 2 分钟后过期，结果显示 30 秒后清除。")
+        except (OSError, ValueError, engine.BadDirectory, tk.TclError, OverflowError):
+            if valid(owner):
+                self.compare_btn.configure(text="Invalid folder · retry" if en else "目录不可用，重新选择")
+            return
+        finally:
+            self.selecting = False
+        if self.thread or not valid(owner):
+            return
+        self.dismiss_import()
+        win = self.import_win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.transient(self.root)
+        win.configure(bg=BG, padx=self.px(14), pady=self.gap(12))
+        self.root.layout.place(win, preview=True)
+        win.title("TaskReady · " + ("Compare environments" if en else "环境比较"))
+        heading = label(win, "Review scope and sources" if en else "核对比较范围和来源", size=17, bold=True)
+        heading.pack(fill="x")
+        actions = tk.Frame(win, bg=BG)
+        actions.pack(side="bottom", fill="x", pady=(self.gap(8), 0))
+        side = ttk.Scrollbar(win)
+        side.pack(side="right", fill="y", pady=self.gap(6))
+        box = self.compare_text = tk.Text(win, width=1, height=1, wrap="char", bd=0,
+                                          exportselection=False, font=(FONT, -self.px(14)),
+                                          padx=self.px(8), pady=self.gap(6), fg=INK,
+                                          yscrollcommand=side.set)
+        side.configure(command=box.yview)
+        box.pack(fill="both", expand=True, pady=self.gap(6))
+        box.bind("<<Copy>>", lambda _: "break")
+        stop = threading.Event()
+        used = False
+        error = ("Comparison unavailable. Review the folder and try again." if en else
+                 "无法完成本次比较。请核对目录后重新选择。")
+
+        def display(text):
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+            box.yview_moveto(0)
+
+        def expire():
+            nonlocal used
+            if self.import_win is win:
+                used = True
+                self.compare_timer = None
+                if self.compare_confirm.winfo_exists():
+                    self.compare_confirm.destroy()
+                heading.configure(text="Expired" if en else "已过期")
+                display("Close and review the scope again." if en else "请关闭窗口，重新选择并核对范围。")
+                self.compare_cancel.configure(text="Close" if en else "关闭")
+
+        def finish(text):
+            heading.configure(text="Comparison" if en else "比较结果")
+            display(text or error)
+            self.compare_timer = self.root.after(30000, expire)
+            self.compare_cancel.configure(text="Close" if en else "关闭")
+
+        def cancel():
+            if self.import_win is not win:
+                return
+            if self.comparing:
+                stop.set()
+                heading.configure(text="Cancelling" if en else "正在取消")
+                display("Result discarded. Waiting for the fixed probes to finish." if en else
+                        "结果已作废。固定探针无法立即中断，正在等待本次采集收尾。")
+                self.compare_cancel.configure(state="disabled")
+            else:
+                self.dismiss_import()
+
+        def poll(worker, mailbox):
+            if self.thread is not worker:
+                return
+            if worker.is_alive():
+                self.root.after(75, poll, worker, mailbox)
+                return
+            worker.join()
+            self.thread = None
+            self.comparing = False
+            if self.closing:
+                self.root.destroy()
+                return
+            if stop.is_set() or not valid(win):
+                if self.import_win is win:
+                    self.dismiss_import()
+                return
+            try:
+                text = mailbox.get_nowait()
+                if comparison_scope(scope[0]) != scope:
+                    text = None
+            except (queue.Empty, OSError, ValueError, engine.BadDirectory):
+                text = None
+            finish(text)
+
+        def confirm():
+            nonlocal used
+            if (used or self.thread or self.selecting or not valid(win)
+                    or not win.winfo_viewable() or stop.is_set()):
+                return
+            used = True
+            if self.compare_timer is not None:
+                self.root.after_cancel(self.compare_timer)
+                self.compare_timer = None
+            if time.monotonic() >= deadline:
+                expire()
+                return
+            self.compare_confirm.destroy()
+            if box.cget("state") != "disabled" or box.get("1.0", "end-1c") != summary:
+                finish(None)
+                return
+            heading.configure(text="Comparing…" if en else "正在比较…")
+            display("Only the current Python is checked. Cancellation waits for the fixed probes." if en else
+                    "只核对当前 Python。取消会丢弃结果，固定探针需要时间收尾。")
+            mailbox = queue.Queue(maxsize=1)
+            worker = threading.Thread(target=compare_worker, args=(card, scope, cases, en, stop, mailbox),
+                                      daemon=False)
+            self.thread, self.cancel_event, self.comparing = worker, stop, True
+            try:
+                worker.start()
+            except RuntimeError:
+                self.thread, self.comparing = None, False
+                finish(None)
+                return
+            self.root.after(75, poll, worker, mailbox)
+
+        self.compare_confirm = self.button(actions, "Confirm comparison" if en else "确认比较", confirm, True)
+        self.compare_confirm.pack(side="left")
+        self.compare_cancel = self.button(actions, "Cancel" if en else "取消", cancel)
+        self.compare_cancel.pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda _: cancel())
+        display(summary)
+        deadline = time.monotonic() + 120
+        self.compare_timer = self.root.after(120000, expire)
+        win.deiconify()
+        win.grab_set()
 
     def new_task(self):
         if self.thread or self.closing or self.selecting or self.import_win:
@@ -842,11 +1406,21 @@ class App:
             self.changed()
         self.import_caption()
 
-    def choose_export(self, owner):
+    def choose_export(self, owner, *, card=None):
+        v2 = card is not None
+        declaration = self.card if v2 else self.retained
         if (owner is not self.import_win or self.closing or self.selecting or self.thread
-                or not self.retained or self.pending or self.approval):
+                or not declaration or self.pending or self.approval
+                or (v2 and (card is not declaration or type(card) is not cards.Card))):
             return
-        revision, declaration, en = self.revision, self.retained, self.en
+        revision, en = self.revision, self.en
+        retained = self.retained
+
+        def valid():
+            return (not self.closing and not self.selecting and not self.thread
+                    and self.revision == revision and self.en == en and self.retained is retained
+                    and not self.pending and not self.approval and (not v2 or self.card is declaration))
+
         self.selecting = True
         failed = False
         try:
@@ -857,11 +1431,11 @@ class App:
             failed, folder = True, ""
         finally:
             self.selecting = False
-        if (owner is not self.import_win or revision != self.revision or self.closing
-                or self.retained is not declaration or self.thread):
+        if owner is not self.import_win or not valid():
             return
         if failed:
-            self.export_btn.configure(text="Try again" if en else "选择失败，请重试")
+            button = self.card_export if v2 else self.export_btn
+            button.configure(text="Try again" if en else "选择失败，请重试")
             return
         if not folder:
             return
@@ -871,7 +1445,7 @@ class App:
         win.transient(self.root)
         win.configure(bg=BG, padx=self.px(16), pady=self.gap(12))
         self.root.layout.place(win, preview=True)
-        win.title("TaskReady · " + ("Export declaration" if en else "导出声明"))
+        win.title("TaskReady · " + ("Export declaration" if en else "导出声明") + (" v2" if v2 else ""))
         win.protocol("WM_DELETE_WINDOW", self.dismiss_import)
         win.bind("<Escape>", lambda _: self.dismiss_import())
         actions = tk.Frame(win, bg=BG)
@@ -886,8 +1460,7 @@ class App:
         content.pack(fill="both", expand=True)
 
         def current():
-            return (self.import_win is win and not self.closing and not self.thread and not self.selecting
-                    and self.revision == revision and self.retained is declaration and not self.pending)
+            return self.import_win is win and valid()
 
         def readonly(text, expand):
             area = tk.Frame(content, bg=BG)
@@ -913,7 +1486,8 @@ class App:
             if not current():
                 return
             try:
-                snapshot = exporter.prepare(folder, self.export_name.get(), declaration, engine)
+                snapshot = exporter.prepare(folder, self.export_name.get(), declaration, engine,
+                                            v2=cards if v2 else None)
             except (OSError, ValueError, OverflowError):
                 self.export_status.configure(fg=COLORS["ERROR"][1], text=(
                     "Choose an unused .json name in a regular local NTFS folder. Links are blocked." if en else
@@ -923,6 +1497,8 @@ class App:
                 child.destroy()
             self.export_review.destroy()
             heading.configure(text="Review destination and JSON" if en else "核对完整目标路径与 JSON")
+            if v2:
+                heading.configure(text="Review v2 destination and JSON" if en else "核对 v2 完整目标路径与 JSON")
             self.export_path = readonly(str(snapshot.path), False)
             self.export_json = readonly(snapshot.data.decode("utf8"), True)
             self.export_status.configure(fg=TEAL, text=(
@@ -941,7 +1517,7 @@ class App:
                     if (self.export_path.get("1.0", "end-1c") != str(snapshot.path)
                             or self.export_json.get("1.0", "end-1c").encode() != snapshot.data):
                         raise ValueError
-                    exporter.save(snapshot, declaration, engine)
+                    exporter.save(snapshot, declaration, engine, v2=cards if v2 else None)
                 except exporter.Incomplete:
                     self.export_status.configure(fg=COLORS["ERROR"][1], text=(
                         "An incomplete new file may remain. Check the destination before trying a new name." if en else
@@ -1094,6 +1670,7 @@ class App:
 
     def clear(self):
         if not self.closing:
+            self.card = None
             self.forget_import()
             self.path.set("")
             self.combo.set(self.tr("请选择任务"))
@@ -1309,7 +1886,7 @@ class App:
                 finally:
                     self.switching = False
         self.refresh_hint()
-        if self.thread:
+        if self.thread and not self.comparing:
             self.cancel_event.set()
             self.show("BUSY", "选择已变更", "正在停止上次检查，完成后请重新体检。")
         else:
@@ -1332,6 +1909,7 @@ class App:
         if self.thread or self.closing or self.import_win or self.selecting:
             return
         self.show("BUSY", "正在体检…", "正在核对本机工具、项目文件和版本要求，可随时取消。")
+        self.card_btn.configure(state="disabled")
         self.new_btn.configure(state="disabled")
         self.import_btn.configure(state="disabled")
         self.start_btn.grid_remove()
@@ -1347,6 +1925,7 @@ class App:
             self.thread = None
             self.cancel_btn.grid_remove()
             self.start_btn.grid()
+            self.card_btn.configure(state="normal")
             self.new_btn.configure(state="normal")
             self.import_btn.configure(state="normal")
             self.show("ERROR", "无法启动检查", "请稍后再试。")
@@ -1354,12 +1933,15 @@ class App:
         self.root.after(65, self.collect, self.thread)
 
     def cancel(self):
+        if self.comparing:
+            self.cancel_event.set()
+            return
         if self.thread and not self.closing:
             self.cancel_event.set()
             self.show("BUSY", "正在取消…", "正在停止检查和相关探针。")
 
     def collect(self, owner):
-        if owner is not self.thread or owner is None:
+        if self.comparing or owner is not self.thread or owner is None:
             return
         if owner.is_alive():
             self.root.after(65, self.collect, owner)
@@ -1369,6 +1951,7 @@ class App:
         self.thread = None
         self.cancel_btn.grid_remove()
         self.start_btn.grid()
+        self.card_btn.configure(state="normal")
         self.new_btn.configure(state="normal")
         self.import_btn.configure(state="normal")
         if self.closing:
@@ -1405,6 +1988,7 @@ class App:
             self.completed = None
 
     def close(self):
+        self.card = None
         self.closing = True
         self.forget_import()
         self.invalidate_summary()

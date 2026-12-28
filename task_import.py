@@ -112,7 +112,7 @@ def open_read(path):
     return os.fdopen(fd, "rb", buffering=0)
 
 
-def read(filename, rules):
+def read_bytes(filename, rules):
     require(os.name == "nt" and type(filename) is str and len(filename) <= 512)
     normal = filename.replace("\\", "/")
     require(re.fullmatch(r"[A-Za-z]:/.+", normal) and normal.lower().endswith(".json"))
@@ -135,4 +135,8 @@ def read(filename, rules):
         require(len(raw) == before.st_size)
         same(os.fstat(stream.fileno()))
         same(rules.inspect(path))
-    return parse(raw)
+    return raw
+
+
+def read(filename, rules):
+    return parse(read_bytes(filename, rules))

@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 2,
+  "name": "API demo",
+  "checks": [
+    {
+      "id": "python.version",
+      "params": {
+        "minimum": "3.11.0",
+        "before": "3.15.0"
+      }
+    },
+    {
+      "id": "entry.present",
+      "params": {
+        "entryId": "app"
+      }
+    },
+    {
+      "id": "distribution.metadata",
+      "params": {
+        "packageId": "requests",
+        "minimum": "2.0.0",
+        "before": "3.0.0"
+      }
+    }
+  ]
+}
